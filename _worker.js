@@ -6,7 +6,8 @@
  *   2. 鉴权不落库明文密码：会话标记 = md5(ADMIN + host + ua)，
  *      登录时用常数时间比较 md5(输入密码 + host + ua)，命中即下发 HttpOnly Cookie。
  *   3. 订阅 token 与管理员会话标记解耦：/sub?token=... 只要 token 对就出配置，
- *      因此 token 可以单独重置（旧链接立即失效）。
+ *      因此 token 可以单独重置（旧链接立即失效）。token 记录 auth:subToken 每次直读 KV、
+ *      不进 KV 内存缓存，所以重置后其它 isolate 不会继续按旧值放行（见第 3.1 节）。
  *   4. 注册 WARP 凭证：每次随机打乱注册入口的尝试顺序，
  *      先试第一个入口，失败就换另一个；入口内部再走版本降级链，全程 fetch 直连。
  *      入口地址属内部实现细节，任何错误文案、注释与日志都不得暴露。
@@ -15,10 +16,15 @@
  *   ADMIN            必需，管理员密码明文（一切鉴权的根基）
  *   KV               必需，KV 命名空间
  *   ADMIN_RAW_BASE   可选，管理页静态资源源地址
+ *   KV_CACHE_TTL     可选，KV 内存缓存 TTL（单位：秒，默认 300 即 5 分钟，上限同样为 300）；
+ *                    配置值超出上限会被截断为 300 秒；0 或负数关闭缓存，非法值回退默认，
+ *                    读写全部直连 KV（见第 3.1 节）。缓存只覆盖 WARP 凭证
+ *                    （warp:wg:v1 / warp:masque:v1）；订阅 token（auth:subToken）与
+ *                    VPN Gate 库存（vpngate:pool:v2）任何情况下都直读 KV
  *
  * 路由
  *   GET  /                    登录页（反代 raw，失败回退内置页）
- *   POST /api/login           登录
+ *   POST /api/login           登录（失败计数为 isolate 级纯内存，不读不写 KV，见第 11.1 节）
  *   POST /api/logout          退出
  *   GET  /api/status          面板状态（自动创建订阅 token）
  *   GET  /api/subtoken        取当前订阅 token（明文）
@@ -71,15 +77,20 @@ const EDGE_PUBLIC_KEY_FALLBACK =
 const KV_WG = "warp:wg:v1";
 const KV_MASQUE = "warp:masque:v1";
 const KV_SUB_TOKEN = "auth:subToken";
-const KV_AUTH_FAIL = "auth:fail:";
-// VPN Gate 落地节点池快照：{at, nodes}（详见第 8.2 节）
-// v2：节点命名改为「<CC>住宅/机房-<n>」，旧 key（VPNGate-CC-n 命名）不再读取
+// 订阅 token 记录 {token, ts}：故意不进 KV 内存缓存，每次直读（重置后旧 token 立刻失效，见第 3.1 节）。
+// 注：登录失败计数不再落 KV，改为 isolate 级内存 Map（第 11.1 节 LOGIN_FAIL_STORE）。
+// 旧版本曾写入的登录失败计数 KV 键已废弃，本版本对它不再有任何读 / 写 / 删操作。
+// VPN Gate 落地节点库存快照：{at, nodes}（详见第 8.2 节）。每次 YAML /sub 先直读它，
+// 上游成功后立刻用最新版（≤24 个）原样覆写，不设过期；上游失败保持原样。
+// v2：KV 键沿用 v2；节点展示名升级为「<国旗> <中文国名>-<住宅/机房>-<n>」（国旗与国名间有一个空格，如 🇯🇵 日本-住宅-1），
+// 旧 key（VPNGate-CC-n 命名）不再读取；v2 库存里的旧名（JP住宅-1）读入时自动迁移成新展示名
 const KV_VPNGATE = "vpngate:pool:v2";
 
 const COOKIE_NAME = "warp_auth";
 const COOKIE_MAX_AGE = 2592000;          // 30 天
-const LOGIN_FAIL_LIMIT = 10;             // 同一 IP 连续失败上限
-const LOGIN_FAIL_TTL = 600;              // 失败计数窗口（秒）
+const LOGIN_FAIL_LIMIT = 5;              // 同一 IP 连续失败上限（isolate 级内存计数，见第 11.1 节）
+const LOGIN_FAIL_TTL = 600;              // 失败计数窗口（秒，滑动：每次失败后重算 expireAt）
+const LOGIN_FAIL_STORE_MAX = 4096;       // 内存计数条目上限，防伪造 CF-Connecting-IP 打爆内存
 
 const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 const TEXT_HEADERS = { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" };
@@ -214,10 +225,157 @@ function safeEqual(a, b) {
     return diff === 0;
 }
 
-async function kvJson(env, key) {
+/* ------------------------- 3.1 KV 内存缓存层 -------------------------
+ *
+ * 背景：KV 的每日读额度很紧（免费额度一天 10 万次读）。管理面板打开一轮（/api/status、
+ * /api/keys、/api/subtoken）与每次 /sub 拉订阅都要读凭证类键（warp:wg:v1、warp:masque:v1
+ * 各 1 次），模板被大量拉取时额度先被读请求耗尽。因此在这里建一层模块级内存缓存，把热路径
+ * 的凭证类 KV 读降到「每个 isolate 生命周期内基本每类数据各一次」。
+ *
+ * 故意不进本缓存、每次直读 KV 的键（每请求各 1 次 get，不受 TTL 影响）：
+ *   - auth:subToken（订阅 token 记录）：/api/status、/api/subtoken、/sub 每次都直读。
+ *     重置链接必须跨 isolate 尽快生效——缓存 300s 会让别的实例继续接受旧 token。
+ *   - vpngate:pool:v2（VPN Gate 落地节点库存）：每次 YAML /sub 都要读真实库存并在上游
+ *     成功后立刻覆写（详见下文「不进白名单的键」）。
+ *   - 登录失败计数：根本不在 KV 里，是 isolate 级纯内存 Map（见第 11.1 节）。
+ *
+ * 设计
+ *   - 隔离：缓存以 env.KV 绑定对象为键（WeakMap）。不同绑定 / 不同测试 mock 之间绝不串
+ *     数据；绑定对象本身被回收时整份缓存随之消失。
+ *   - 内容：KV 里存的解析后的 JSON 对象，只有 WARP 凭证两个键——warp:wg:v1（AmneziaWG）
+ *     与 warp:masque:v1（MASQUE）。命中时不再调用 env.KV.get。
+ *   - TTL：默认 KV_CACHE_TTL_MS（300s，即 5 分钟），可用环境变量 env.KV_CACHE_TTL（单位：秒）
+ *     覆盖；非法值回退默认，0 或负数彻底关闭缓存（全部读写直连 KV，行为与改动前等价）。
+ *     默认值与硬上限相同（KV_CACHE_TTL_MAX_MS = 300s）：配置值超过上限一律截断为 300s，
+ *     无法把缓存 TTL 调到 5 分钟以上。TTL 是凭证缓存的跨 isolate 最终一致上限：别的实例
+ *     重新初始化覆盖 wg / masque 凭证后，本实例最多在一个 TTL 内仍按旧值服务
+ *     （订阅 token 重置不走缓存，改完直读即刻生效，见上）。过期后惰性回源。
+ *   - 写穿透：kvPutJson 成功写入后立刻刷新缓存（expireAt = now + TTL）。注册 / 重新初始化
+ *     写入 wg、masque 凭证之后，同实例下一次读一定是最新值。写 auth:subToken、
+ *     vpngate:pool:v2 不在白名单，没有写穿透可言：后续读一律直读 KV，天然拿到刚写入的新值。
+ *   - 并发去重：同一 key 同一时刻只发一次 env.KV.get，并发调用方共享同一个 in-flight
+ *     Promise；Promise 结束（成功或失败）立即摘掉记录，临时失败不会被固化。
+ *   - 失败不缓存：KV 返回空 / JSON 损坏时只去重不写缓存，避免初始化完成后长期读到空值。
+ *   - 对象防污染：缓存本体只在内部持有，进出都做一次浅拷贝（cloneKvCachedValue），调用方
+ *     原地改对象不会污染缓存；嵌套结构（元素对象，以及带 nodes 数组时只额外复制一层数组）
+ *     按只读约定共享。
+ *   - 不进白名单的键（一律直连 KV）有两类：
+ *     1) auth:subToken：订阅 token 的安全撤销语义要求「重置即生效」。本缓存是 isolate 级、
+ *        默认 5 分钟，一旦缓存它，别处 /api/subtoken/reset 之后本实例仍会用旧 token 放行
+ *        /sub 最长 300s。因此 readSubTokenRecord / readSubToken 显式走 kvReadJsonDirect，
+ *        每请求 1 次 get（/api/status、/api/subtoken、/sub 各 1 次）。
+ *     2) vpngate:pool:v2（VPN Gate 落地节点库存）：每次 YAML /sub 都要读「真实库存」——
+ *        上游成功要立即用最新版覆写它，上游失败要靠它兜底；一旦被 isolate 内存缓存 5 分钟，
+ *        同实例会拿旧库存覆盖新写的池 / 看不到别处写入的库存。因此该键的 kvJson / kvPutJson
+ *        一律直连 KV（每请求 1 次 get、上游成功时 1 次 put）。
+ *   - 安全状态不进本缓存：登录防爆破计数早已不落 KV，现在是 isolate 级纯内存 Map
+ *     （LOGIN_FAIL_STORE，按 IP 计数、10 分钟滑动 TTL、带容量上限，详见第 11.1 节），
+ *     全程不读不写 KV，也不经过本缓存层。其语义是「单 isolate 尽力限流」：跨 isolate
+ *     不同步、实例重启后计数重置；安全底线仍然是足够强的 ADMIN 密码。
+ *
+ * 为什么不用 wrangler.toml 声明 KV_CACHE_TTL：wrangler.toml 已开 keep_vars = true，
+ * 在 Cloudflare 面板（Workers / Pages 的环境变量）里直接加这个变量即可，无需改配置。
+ * ------------------------------------------------------------------------- */
+
+/**
+ * 走内存缓存的 KV 键白名单：仅 WARP 凭证（warp:wg:v1 / warp:masque:v1）。
+ * 订阅 token（auth:subToken）、VPN Gate 库存（vpngate:pool:v2）与安全状态都不在其中，
+ * 登录失败计数根本不落 KV——理由见第 3.1 节。
+ */
+const KV_CACHE_KEYS = new Set([KV_WG, KV_MASQUE]);
+/** 默认缓存 TTL（毫秒，5 分钟）：也是默认值与上限，同时是凭证缓存的跨 isolate 最终一致最大延迟。 */
+const KV_CACHE_TTL_MS = 300000;
+/** 缓存 TTL 硬上限（毫秒，5 分钟）：env.KV_CACHE_TTL 超过它时一律截断到该值。 */
+const KV_CACHE_TTL_MAX_MS = 300000;
+
+/**
+ * env.KV 对象 -> { map: Map<key, {value, expireAt}>, version: number }。
+ * version 在写穿透与 clearKvCache 时递增：正在进行的读只要发现版本变了就不回写缓存，
+ * 避免「读旧值」的并发请求把刚写入的新值盖回去。
+ */
+const KV_CACHE_STORE = new WeakMap();
+/** env.KV 对象 -> Map<key, Promise>：同一 key 的并发读共享一个 in-flight Promise。 */
+const KV_CACHE_INFLIGHT = new WeakMap();
+
+/** 能否作为 WeakMap 键（正常是 KV 命名空间绑定对象，测试里可能是普通对象）。 */
+function isKvCacheHost(v) {
+    return !!v && (typeof v === "object" || typeof v === "function");
+}
+
+/**
+ * 解析缓存 TTL（毫秒）。env.KV_CACHE_TTL 单位为秒；缺失 / 非法值回退默认（300s）；
+ * 0 或负数返回 0 表示关闭缓存；正值超过上限（300s）时截断为 KV_CACHE_TTL_MAX_MS。
+ * 例：60 → 60000，300 → 300000，600 → 300000（截断），0.05 → 50，0 / -1 → 0。
+ * @param {object|null|undefined} env Worker 环境
+ * @returns {number} 毫秒；返回 0 表示缓存关闭，最大不超过 KV_CACHE_TTL_MAX_MS
+ */
+function kvCacheTtlMs(env) {
+    const raw = env ? env.KV_CACHE_TTL : undefined;
+    if (typeof raw === "number") {
+        if (!Number.isFinite(raw)) return KV_CACHE_TTL_MS;
+        return raw > 0 ? Math.min(raw * 1000, KV_CACHE_TTL_MAX_MS) : 0;
+    }
+    if (typeof raw === "string") {
+        const s = raw.trim();
+        if (!s) return KV_CACHE_TTL_MS;
+        const n = Number(s);
+        if (!Number.isFinite(n)) return KV_CACHE_TTL_MS;
+        return n > 0 ? Math.min(n * 1000, KV_CACHE_TTL_MAX_MS) : 0;
+    }
+    // undefined / null / 布尔等其它类型：按未配置处理
+    return KV_CACHE_TTL_MS;
+}
+
+/** 该 key 是否在缓存白名单内。 */
+function isKvCacheKey(key) {
+    return KV_CACHE_KEYS.has(String(key));
+}
+
+/** 取（或懒建）某个 KV 绑定上的缓存容器。 */
+function kvCacheHolder(kv) {
+    let holder = KV_CACHE_STORE.get(kv);
+    if (!holder) {
+        holder = { map: new Map(), version: 0 };
+        KV_CACHE_STORE.set(kv, holder);
+    }
+    return holder;
+}
+
+/** 取（或懒建）某个 KV 绑定上的 in-flight 去重表。 */
+function kvInflightOf(kv) {
+    let table = KV_CACHE_INFLIGHT.get(kv);
+    if (!table) {
+        table = new Map();
+        KV_CACHE_INFLIGHT.set(kv, table);
+    }
+    return table;
+}
+
+/**
+ * 缓存值浅拷贝：返回副本而不是缓存本体，防止调用方原地改对象污染缓存。
+ * 带 nodes 数组的对象额外复制一层 nodes 数组（元素对象按只读约定共享）。
+ * @param {object|null} value 缓存中的对象
+ * @returns {object|null} 浅拷贝
+ */
+function cloneKvCachedValue(value) {
+    if (!value || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.slice();
+    const copy = { ...value };
+    if (Array.isArray(copy.nodes)) copy.nodes = copy.nodes.slice();
+    return copy;
+}
+
+/**
+ * 直读 KV 并解析 JSON（不走缓存的唯一实现；env.KV.get 抛错则向上抛）。
+ * 空值 / 非对象 / JSON 损坏统一返回 null。
+ * @param {object} env Worker 环境
+ * @param {string} key KV 键
+ * @returns {Promise<object|null>}
+ */
+async function kvReadJsonDirect(env, key) {
+    const raw = await env.KV.get(key);
+    if (!raw) return null;
     try {
-        const raw = await env.KV.get(key);
-        if (!raw) return null;
         const obj = JSON.parse(raw);
         return obj && typeof obj === "object" ? obj : null;
     } catch {
@@ -225,13 +383,123 @@ async function kvJson(env, key) {
     }
 }
 
+/**
+ * 读 KV JSON（内存缓存 + 并发去重）。命中未过期直接返回副本，不发 kv.get；
+ * 未命中时同一 key 只发一次 kv.get，并发调用方共享同一个 Promise。
+ * KV 抛错时向上抛（与 readSubTokenRecord / readSubToken 的直读语义一致，
+ * 需要吞掉错误的调用方自己 try/catch，见 kvJson）。
+ * @param {object} env Worker 环境
+ * @param {string} key KV 键
+ * @returns {Promise<object|null>} 解析后的对象副本；缺失 / 损坏为 null
+ */
+async function kvGetJsonCached(env, key) {
+    const kv = env && env.KV;
+    const ttlMs = kvCacheTtlMs(env);
+    // 旁路：缓存关闭（KV_CACHE_TTL<=0）、非白名单键、KV 绑定不可用 → 直连 KV
+    if (ttlMs <= 0 || !isKvCacheKey(key) || !isKvCacheHost(kv)) {
+        return cloneKvCachedValue(await kvReadJsonDirect(env, key));
+    }
+
+    const holder = kvCacheHolder(kv);
+    const hit = holder.map.get(key);
+    if (hit && hit.expireAt > Date.now()) return cloneKvCachedValue(hit.value);
+
+    const inflight = kvInflightOf(kv);
+    const pending = inflight.get(key);
+    if (pending) return cloneKvCachedValue(await pending);
+
+    const versionAtStart = holder.version;
+    const task = (async () => {
+        const value = await kvReadJsonDirect(env, key);
+        // 只回填「读到对象」且期间没被写入 / 清理过的结果
+        if (value !== null && holder.version === versionAtStart) {
+            const ttl = kvCacheTtlMs(env);
+            if (ttl > 0) holder.map.set(key, { value, expireAt: Date.now() + ttl });
+        }
+        return value;
+    })();
+    inflight.set(key, task);
+    try {
+        return cloneKvCachedValue(await task);
+    } finally {
+        // 无论成功失败都摘掉 in-flight 记录，避免一次临时失败被永久固化
+        if (inflight.get(key) === task) inflight.delete(key);
+    }
+}
+
+/**
+ * 写穿透：KV 写成功后同步刷新内存缓存（只对白名单 key、且值确实是对象时生效）。
+ * 同时递增 version，让还在飞行的旧读请求放弃回写缓存。
+ * @param {object} env Worker 环境
+ * @param {string} key KV 键
+ * @param {object} value 刚写入的值
+ * @returns {void}
+ */
+function kvCacheWriteThrough(env, key, value) {
+    const kv = env && env.KV;
+    const ttlMs = kvCacheTtlMs(env);
+    if (ttlMs <= 0 || !isKvCacheKey(key) || !isKvCacheHost(kv)) return;
+    if (!value || typeof value !== "object") return;   // 与读路径一致：只缓存对象形态
+    const holder = kvCacheHolder(kv);
+    holder.map.set(key, { value: cloneKvCachedValue(value), expireAt: Date.now() + ttlMs });
+    holder.version += 1;
+}
+
+/**
+ * 清空 KV 内存缓存（强制回源），供自检 / 测试复用。
+ * 同时递增版本号并摘掉 in-flight 记录：正在进行中的读不会再把旧值写回缓存。
+ * @param {object} kv KV 绑定对象（即 env.KV）；不可用作键时无效果
+ * @param {string} [key] 指定键；省略则清空该绑定上的全部键
+ * @returns {void}
+ */
+function clearKvCache(kv, key) {
+    if (!isKvCacheHost(kv)) return;
+    const holder = KV_CACHE_STORE.get(kv);
+    const inflight = KV_CACHE_INFLIGHT.get(kv);
+    const all = key === undefined || key === null || key === "";
+    if (holder) {
+        if (all) holder.map.clear();
+        else holder.map.delete(String(key));
+        holder.version += 1;
+    }
+    if (inflight) {
+        if (all) inflight.clear();
+        else inflight.delete(String(key));
+    }
+}
+
+/**
+ * 读 KV JSON（走内存缓存，见第 3.1 节；不在白名单的键如 auth:subToken、vpngate:pool:v2 直连 KV）。
+ * 缺失 / 值损坏 / KV 抛错一律返回 null。
+ * @param {object} env Worker 环境
+ * @param {string} key KV 键
+ * @returns {Promise<object|null>} 解析结果副本
+ */
+async function kvJson(env, key) {
+    try {
+        return await kvGetJsonCached(env, key);
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * 写 KV JSON；写成功后写穿透刷新内存缓存（见第 3.1 节；不在白名单的键如 auth:subToken、
+ * vpngate:pool:v2 不写缓存）。
+ * @param {object} env Worker 环境
+ * @param {string} key KV 键
+ * @param {object} value 待写入对象
+ * @param {object} [options] KV put 选项（如 expirationTtl）
+ * @returns {Promise<boolean>} 是否写入成功
+ */
 async function kvPutJson(env, key, value, options) {
     try {
         await env.KV.put(key, JSON.stringify(value), options);
-        return true;
     } catch {
         return false;
     }
+    kvCacheWriteThrough(env, key, value);
+    return true;
 }
 
 function errText(e) {
@@ -329,18 +597,21 @@ function uniqueSubToken(env, host, ua, previous) {
     return { token, ts };
 }
 
-/** 读取订阅 token 记录（含时间戳）；缺失或损坏时返回 { token: "", ts: 0 }。 */
+/**
+ * 读取订阅 token 记录（含时间戳）；缺失或损坏时返回 { token: "", ts: 0 }。
+ *
+ * 显式直读 KV（kvReadJsonDirect），不经过任何内存缓存 / in-flight 缓存：
+ * 重置链接必须跨 isolate 尽快生效，仅缓存 300s 会让别的实例继续放行旧 token。
+ * env.KV.get 抛错则向上抛（由路由顶层 catch 统一转成 500 内部错误，与改动前一致）。
+ * @param {object} env Worker 环境
+ * @returns {Promise<{token: string, ts: number}>}
+ */
 async function readSubTokenRecord(env) {
-    const raw = await env.KV.get(KV_SUB_TOKEN);
-    if (!raw) return { token: "", ts: 0 };
-    try {
-        const obj = JSON.parse(raw);
-        const token = obj && typeof obj.token === "string" ? obj.token : "";
-        const ts = obj && Number.isFinite(obj.ts) ? obj.ts : 0;
-        return { token, ts };
-    } catch {
-        return { token: "", ts: 0 };
-    }
+    const obj = await kvReadJsonDirect(env, KV_SUB_TOKEN);
+    if (!obj) return { token: "", ts: 0 };
+    const token = typeof obj.token === "string" ? obj.token : "";
+    const ts = Number.isFinite(obj.ts) ? obj.ts : 0;
+    return { token, ts };
 }
 
 /** 读取订阅 token；缺失（或值损坏）时按规则生成并写入 KV（幂等）。 */
@@ -352,15 +623,18 @@ async function ensureSubToken(env, host, ua) {
     return next.token;
 }
 
+/**
+ * 读取订阅 token 明文（/sub 鉴权用）；缺失 / 损坏返回空串。
+ *
+ * 同 readSubTokenRecord：显式直读 KV，不走 KV 内存缓存——重置后旧 token 必须立刻失效，
+ * 不能被本 isolate 的 300s 缓存继续接受。env.KV.get 抛错向上抛（顶层 catch 转 500）。
+ * @param {object} env Worker 环境
+ * @returns {Promise<string>}
+ */
 async function readSubToken(env) {
-    const raw = await env.KV.get(KV_SUB_TOKEN);
-    if (!raw) return "";
-    try {
-        const obj = JSON.parse(raw);
-        return obj && typeof obj.token === "string" ? obj.token : "";
-    } catch {
-        return "";
-    }
+    const obj = await kvReadJsonDirect(env, KV_SUB_TOKEN);
+    if (!obj) return "";
+    return typeof obj.token === "string" ? obj.token : "";
 }
 
 function maskToken(token) {
@@ -1068,8 +1342,11 @@ const MIHOMO_TEMPLATE = `
 #   __VPNGATE_PROXIES__  位于 proxies: 之下（__PROXIES__ 行之后），独占一行（保留 2 空格缩进）。
 #                   生成时被替换为 VPN Gate OpenVPN 落地节点列表项；无可用节点时整行删除。
 #   __LANDING_PROXIES__  位于「🏠 落地选择」分组的 proxies: 行（独占该行的值位置）。
-#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "JP住宅-1", ...]。
+#                   生成时被替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]。
 #                   首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果）。
+#                   其余成员先排序再添加：国家代码 ASCII 升序 → 住宅优先于机房 → 序号数值升序
+#                   （故 🇯🇵 日本-住宅-2 排在 🇯🇵 日本-住宅-10 前、🇯🇵 日本-住宅-* 全部排在 🇯🇵 日本-机房-* 前）。
+#                   排序只作用于本分组，proxies: 里的落地节点定义顺序（库存 + 上游合并顺序）不变。
 #
 # 校验（生成后必做，替换后的成品文件）：
 #   mihomo -t -f ./warp.yaml
@@ -1224,7 +1501,8 @@ proxy-groups:
     interval: 150
     tolerance: 50
     proxies: [__NODE_NAMES__]
-  # 住宅落地出口：默认首项「🚀 节点选择」= 不追加落地（沿用 🚀 节点选择 的结果，保持原行为）；
+  # 住宅落地出口：默认首项（0 号）固定「🚀 节点选择」= 不追加落地（沿用 🚀 节点选择 的结果，保持原行为）；
+  # 其余成员按「国家代码升序 → 住宅优先于机房 → 序号数值升序」排序后再添加（避免多国节点交错）；
   # 选中任一落地节点即链式：🚀 节点选择（WARP 载体，见节点块的 dialer-proxy）→ VPN Gate OpenVPN 出口
   # 注意：mihomo 的 openvpn 出站只支持 TCP，VPN Gate 侧也只发 IPv4（节点块里 udp: true 仅为内核 outbound 宣告）
   - name: "🏠 落地选择"
@@ -2230,18 +2508,109 @@ function renderNodeNames(nodeNames) {
 }
 
 /**
- * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或 `["🚀 节点选择", "JP住宅-1", ...]`）。
+ * 从落地节点名开头的国旗 emoji（两个区域指示符字母，如 🇯🇵）反解出国家代码（"JP"）。
+ * 区域指示符 U+1F1E6..U+1F1FF 依次对应 A..Z；不是两位区域指示符开头（如白旗 🏳️ / 旧命名）返回空串。
+ * @param {string} name 节点名
+ * @returns {string} 两位大写国家代码或空串
+ */
+function vpnGateCountryCodeFromFlag(name) {
+    const chars = Array.from(String(name === null || name === undefined ? "" : name));
+    if (chars.length < 2) return "";
+    const a = chars[0].codePointAt(0);
+    const b = chars[1].codePointAt(0);
+    if (a < 0x1F1E6 || a > 0x1F1FF || b < 0x1F1E6 || b > 0x1F1FF) return "";
+    return String.fromCharCode(65 + (a - 0x1F1E6), 65 + (b - 0x1F1E6));
+}
+/** 落地节点类别在「🏠 落地选择」成员列表里的排序优先级：住宅在前（0），机房在后（1）。 */
+const VPNGATE_SORT_RANK_HOME = 0;
+const VPNGATE_SORT_RANK_IDC = 1;
+
+/**
+ * 把成员名归一化成字符串（null / undefined 视为空串，与原渲染行为的「跳过空名」一致）。
+ * @param {*} name 任意成员值
+ * @returns {string} 归一化后的字符串（可能为空串）
+ */
+function normalizeVpnGateName(name) {
+    return name === null || name === undefined ? "" : String(name);
+}
+
+/**
+ * 取落地节点名的排序键：国家代码 / 类别优先级 / 序号数值。
+ *
+ * 节点命名为「<国旗 emoji> <中文国家名>-<住宅|机房>-<序号>」（国旗与国名之间有一个空格，如 `🇯🇵 日本-住宅-1`）：
+ *   - 国家代码从开头的国旗 emoji 反解（区域指示符 → 字母），因此仍能按 ISO 代码 ASCII 升序排列；
+ *   - 类别与序号取名字末尾的 `-(住宅|机房)-<序号>`（国家名里允许出现连字符，不影响后缀匹配）；
+ *   - 白旗 🏳️（上游国家代码缺失 / 非 ISO 码时的兜底）没有国家代码，按 `ZZZ` 排在所有真实国家之后；
+ *   - 不符合 `VPNGATE_NAME_RE` 的名字（旧命名、无空格展示名 `🇯🇵日本-住宅-1`、缺国名如 `🇯🇵 -住宅-1`、含换行等）返回 null（排在最后，调用方按「非法名排在所有合法名之后」处理）。
+ * @param {string} name 归一化后的节点名
+ * @returns {{cc: string, rank: number, index: number}|null} 排序键；非法名返回 null
+ */
+function vpnGateSortKey(name) {
+    const text = normalizeVpnGateName(name);
+    if (!VPNGATE_NAME_RE.test(text)) return null;
+    const suffix = /-(住宅|机房)-([1-9]\d*)$/.exec(text);
+    if (suffix === null) return null;
+    let cc = vpnGateCountryCodeFromFlag(text);
+    if (!cc) {
+        if (!text.startsWith("🏳️")) return null;
+        cc = "ZZZ";
+    }
+    return {
+        cc,
+        rank: suffix[1] === VPNGATE_LABEL_HOME ? VPNGATE_SORT_RANK_HOME : VPNGATE_SORT_RANK_IDC,
+        index: Number(suffix[2]),
+    };
+}
+
+/**
+ * 「🏠 落地选择」成员列表的排序比较器（内部函数，不导出；纯函数、确定性、严格全序，绝不返回 NaN）。
+ *
+ * 排序键优先级：
+ *   1. 国家代码（由国旗 emoji 反解出的 ISO 代码）按 ASCII 升序（`AU` < `JP` < `KR` → 同国节点连成一段）；
+ *   2. 同一国家内 `住宅` 排在 `机房` 前（VPNGATE_LABEL_HOME 优先于 VPNGATE_LABEL_IDC）；
+ *   3. 同一国家 + 类别内序号按数值升序（`🇯🇵 日本-住宅-2` 在 `🇯🇵 日本-住宅-10` 前，不做字典序比较）；
+ * 不符合新命名格式的名字（旧命名 / 防御性分支，正常流程不会出现）排在所有合法名之后，按字符串码升序；
+ * 白旗节点（无国家代码）同样排在真实国家之后；键完全相同时返回 0，由 sort 的稳定性保持原有相对顺序。
+ * @param {*} a 成员名
+ * @param {*} b 成员名
+ * @returns {number} 负数 / 0 / 正数（-1 / 0 / 1）
+ */
+function compareVpnGateNames(a, b) {
+    const sa = normalizeVpnGateName(a);
+    const sb = normalizeVpnGateName(b);
+    const ka = vpnGateSortKey(sa);
+    const kb = vpnGateSortKey(sb);
+    // 非法名一律排后；两个都非法时按字符串码升序，保证全序
+    if (ka === null || kb === null) {
+        if (ka === null && kb === null) return sa < sb ? -1 : sa > sb ? 1 : 0;
+        return ka === null ? 1 : -1;
+    }
+    if (ka.cc !== kb.cc) return ka.cc < kb.cc ? -1 : 1;
+    if (ka.rank !== kb.rank) return ka.rank < kb.rank ? -1 : 1;
+    // 用比较而非相减：序号极大时 Number 会溢出成 Infinity，相减会得到 NaN（比较不会）
+    if (ka.index !== kb.index) return ka.index < kb.index ? -1 : 1;
+    return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+/**
+ * 把「🏠 落地选择」分组的成员列表渲染成流式列表（`["🚀 节点选择"]` 或
+ * `["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]`）。
  * 首项固定为「🚀 节点选择」= 不套落地（沿用 🚀 节点选择 的结果，行为等价于「不套落地」）；
+ * 其余成员先排序再添加（见 compareVpnGateNames：国家代码升序 → 住宅优先于机房 → 序号数值升序），
+ * 避免多国节点交错、序号跳跃；空名（null / undefined / ""）照旧跳过；不修改传入数组。
  * 所有项（含首项）统一 JSON.stringify：组名含 emoji 与空格，带双引号才能被 YAML 正确解析。
- * @param {string[]} vpnGateNames 落地节点名列表
+ * @param {string[]} vpnGateNames 落地节点名列表（按 proxies 里的定义顺序传入，此处排序只影响本分组）
  * @returns {string} 带方括号的流式列表文本；非数组/空数组时返回 `["🚀 节点选择"]`
  */
 function renderLandingProxies(vpnGateNames) {
     const names = Array.isArray(vpnGateNames) ? vpnGateNames : [];
+    // 复制（map 产生新数组）后再 filter + sort：绝不原地修改调用方传入的数组
+    const sorted = names
+        .map(normalizeVpnGateName)
+        .filter((text) => text !== "")
+        .sort(compareVpnGateNames);
     const items = [JSON.stringify("🚀 节点选择")];
-    for (const name of names) {
-        const text = name === null || name === undefined ? "" : String(name);
-        if (!text) continue;
+    for (const text of sorted) {
         items.push(JSON.stringify(text));
     }
     return `[${items.join(", ")}]`;
@@ -2256,7 +2625,9 @@ function renderLandingProxies(vpnGateNames) {
  *   - __VPNGATE_PROXIES__  独占行，有落地节点则替换为节点块（其前补 1 个空行，与 WARP 节点块
  *                          的分块风格一致），无则整行删除（不留空行）；
  *   - __NODE_NAMES__       行内替换为全部 WARP 节点名（🚀 节点选择 / ⚡ 自动选择 两组各一次）；
- *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "JP住宅-1", ...]。
+ *   - __LANDING_PROXIES__  行内替换为 ["🚀 节点选择"] 或 ["🚀 节点选择", "🇦🇺 澳大利亚-住宅-1", "🇯🇵 日本-住宅-1", ...]；
+ *                          首项固定「🚀 节点选择」，其余节点先排序再添加
+ *                          （国家代码升序 → 住宅优先于机房 → 序号数值升序，见 compareVpnGateNames）。
  *
  * @param {string} template MIHOMO_TEMPLATE 原文
  * @param {{proxies: string, nodeNames: string[], vpnGateProxies?: string, vpnGateNames?: string[]}} data
@@ -2264,7 +2635,9 @@ function renderLandingProxies(vpnGateNames) {
  *        nodeNames: 平铺的节点名列表，注入 __NODE_NAMES__；
  *        vpnGateProxies: VPN Gate 节点块文本（首字符为 "\n"，相邻节点块之间以 1 个空行分隔），
  *                        省略/空串时删除占位行；
- *        vpnGateNames: VPN Gate 节点名列表，注入 __LANDING_PROXIES__
+ *        vpnGateNames: VPN Gate 节点名列表（按 proxies 定义顺序传入），注入 __LANDING_PROXIES__；
+ *                        渲染时先排序再添加（国家代码升序 → 住宅优先于机房 → 序号数值升序），
+ *                        首项固定为「🚀 节点选择」；传入数组不会被原地修改
  * @returns {string} 可被 mihomo 直接加载的完整 YAML
  */
 function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "", vpnGateNames = [] }) {
@@ -2313,7 +2686,10 @@ function renderMihomoConfig(template, { proxies, nodeNames, vpnGateProxies = "",
  * @param {object} wg AmneziaWG 设备记录
  * @param {object} masque MASQUE 设备记录
  * @param {object[]} [vpnGateNodes] 已选点的 VPN Gate 节点数组（元素含 name 与渲染所需字段）；
- *        省略/空数组时「🏠 落地选择」只有 ["🚀 节点选择"]（不套落地），输出为 WARP 节点 + 3 个分组
+ *        省略/空数组时「🏠 落地选择」只有 ["🚀 节点选择"]（不套落地），输出为 WARP 节点 + 3 个分组；
+ *        数组顺序 = proxies: 里的落地节点定义顺序（库存 + 上游合并顺序），此处不做排序；
+ *        「🏠 落地选择」成员列表另由 renderLandingProxies 排序（国家代码升序 → 住宅优先于机房 →
+ *        序号数值升序，首项固定「🚀 节点选择」），两者顺序可以不同
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
  * @param {boolean} [includeIpv6] 是否为 IPv6 来源请求（为 true 时追加各协议 ipv6s 补充节点）
  * @returns {string} 可被 mihomo 直接加载的完整 YAML（确定性输出，无时间戳）
@@ -2526,31 +2902,53 @@ function 生成Shadowrocket订阅(wg, masque, endpoints = CFG.endpoints, include
  *   - 只收内联 ca / cert / key 齐全的 profile：缺凭据无法渲染出站；
  *   - 落地节点经载体拨出：节点块固定带 dialer-proxy（指向「🚀 节点选择」）；
  *   - 家宽 / 机房用离线先验：HostName 以 public-vpn 开头视为机房（排序靠后），其余按家宽；
- *   - 节点命名：`<国家代码>住宅-<序号>`（家宽）/ `<国家代码>机房-<序号>`（public-vpn 机房）；
- *   - 池是快照不累积：KV 成功缓存 3h，失败 / 空结果负缓存 5min。
+ *   - 节点命名：`<国旗> <中文国家名>-<住宅|机房>-<序号>`（国旗与国名间有一个空格），如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-机房-1`
+ *     （国旗由上游 `CountryShort` 转区域指示符；中文名统一由 Intl.DisplayNames 生成，
+ *     不做特殊覆盖；Intl 翻译不到时退回上游 `CountryLong` 或国家代码 + 白旗 🏳️）；
+ *   - 池是「库存 + 最新版」两层语义：KV 里存的是上一次成功拉取的库存快照（≤24）；
+ *     每次 YAML /sub 都直读库存 + 实时请求上游：上游成功 → 先把最新版原样覆写进 KV
+ *     （不设过期，上游故障期间库存也不会丢），再把「覆盖前库存 + 最新版」按 host|port
+ *     去重合并下发；上游失败 → 不动 KV，只下发库存。
+ *   - 拉取为流式读取 + 6s 超时：超时 / 读流中断时保留已完整收到的 CSV 行继续解析
+ *     （上游慢响应下也能产出住宅节点）；完全无可用行 / 非 2xx / 连接失败按上游失败处理，
+ *     不覆盖 KV（避免把可用库存清成空池）。
+ *   - 每次拉取（即每次 YAML 订阅）在返回前输出且仅输出一条 `[vpngate] {json}` 日志：
+ *     `{"kv":库存有效节点数,"upstream":上游本次有效节点数,"merged":最终下发节点数,"stats":{分组计数}}`
+ *     （见 summarizeVpnGateNodeStats / logVpnGatePoolStats），只含数量与「国家代码 + 类别」分组名，
+ *     不含 token / host / 端口 / 凭据；日志失败静默忽略，绝不影响订阅响应。
  * 任何失败（网络、解析、KV）都不影响订阅生成：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]。
  * ------------------------------------------------------------------------- */
 
 /** VPN Gate 公共 API 地址（iphone CSV 接口，第 14 列为 .ovpn 的 base64）。 */
 const VPNGATE_API_URL = "https://www.vpngate.net/api/iphone/";
-/** 单次订阅最多注入的落地节点数（与上游客户端连接候选上限一致）。 */
+/**
+ * 单次上游最多选取的落地节点数（与上游客户端连接候选上限一致）：
+ * 既是一次上游成功写入 KV 库存的节点数上限（库存就是某次上游结果的原样快照，不会累积），
+ * 也是响应侧合并前的每边上限——响应 = 库存（≤24）+ 最新版（≤24）去重后最多 48 个。
+ */
 const VPNGATE_MAX_NODES = 24;
-/** 拉取 VPN Gate API 的超时（毫秒）。 */
+/** 拉取 VPN Gate API 的超时（毫秒）；超时后保留流式读取中已完整收到的 CSV 行。 */
 const VPNGATE_TIMEOUT_MS = 6000;
-/** 节点池成功结果的 KV 缓存时长（秒）。 */
-const VPNGATE_CACHE_TTL = 10800;
-/** 拉取失败 / 0 个有效节点时的负缓存时长（秒），避免每次拉订阅都打上游。 */
-const VPNGATE_FAIL_TTL = 300;
 /** 落地节点块 dialer-proxy 固定指向的分组（WARP 载体，组名带 emoji）。 */
 const VPNGATE_DIALER_PROXY = "🚀 节点选择";
 /** 落地节点命名的类别后缀：家宽（普通节点，排序靠前）与机房（public-vpn 前缀的节点）。 */
 const VPNGATE_LABEL_HOME = "住宅";
 const VPNGATE_LABEL_IDC = "机房";
 /**
- * 落地节点名的合法格式（校验 KV 里可能存在的旧版本 / 损坏节点）。
- * 形如 `JP住宅-1`、`KR机房-2`：国家代码（大写字母/数字）+ 类别（住宅|机房）+ 连字符 + 从 1 递增的序号。
+ * 落地节点名的合法格式（当前展示命名）。
+ * 形如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-机房-2`：国旗 emoji（两位区域指示符或白旗 🏳️）+ 一个空格 +
+ * 非空国家名 + `-(住宅|机房)-` + 从 1 递增的序号（无前导零）。
  */
-const VPNGATE_NAME_RE = /^[A-Z0-9]+(?:住宅|机房)-[1-9]\d*$/;
+const VPNGATE_NAME_RE = /^(?:[\u{1F1E6}-\u{1F1FF}]{2}|🏳️) .+-(?:住宅|机房)-[1-9]\d*$/u;
+/**
+ * 旧命名格式（`JP住宅-1` / `KR机房-2`）：只用于兼容迁移已存在的 KV 库存（v2 键）。
+ * 读到旧名节点时 vpnGateStockNodes 会经 nameVpnGateNodes 统一改成新展示名，下游不再产生旧名。
+ */
+const VPNGATE_LEGACY_NAME_RE = /^[A-Z0-9]+(?:住宅|机房)-[1-9]\d*$/;
+/**
+ * 国家代码别名：上游偶尔用非 ISO 写法时映射到 ISO 3166-1 alpha-2，保证国旗 emoji 与中文名正确。
+ */
+const VPNGATE_COUNTRY_CODE_ALIASES = Object.freeze({ UK: "GB" });
 /** CSV 最多解析的行数（解析满即停）。 */
 const VPNGATE_PARSE_CAP = 600;
 /** 请求 VPN Gate API 时携带的 User-Agent。 */
@@ -2882,7 +3280,7 @@ function selectVpnGateNodes(nodes, max) {
     const covered = new Set();
     for (const node of nodes) {
         if (picked.length >= limit) break;
-        const cc = sanitizeCountryCode(node.countryShort);
+        const cc = normalizeVpnGateCountryCode(node.countryShort);
         if (covered.has(cc)) continue;
         covered.add(cc);
         picked.push(node);
@@ -2898,21 +3296,130 @@ function selectVpnGateNodes(nodes, max) {
 }
 
 /**
- * 给选中的节点命名：`<CC>住宅-<n>`（家宽）或 `<CC>机房-<n>`（public-vpn 机房）。
- * 序号按 `(国家代码 | 类别)` 维度在最终选点顺序中从 1 递增，保证唯一且可读
- * （如 `JP住宅-1`、`JP住宅-2`、`JP机房-1` 各自独立计数）。
+ * 把两位 ISO 国家/地区代码转成国旗 emoji（区域指示符字母）：JP → 🇯🇵。
+ * 仅接受两位大写字母，其它输入返回白旗 🏳️（不伪造不存在的国旗）。
+ * @param {string} countryCode 两位大写国家代码
+ * @returns {string}
+ */
+function vpnGateFlagEmoji(countryCode) {
+    const cc = String(countryCode === null || countryCode === undefined ? "" : countryCode).toUpperCase();
+    if (!/^[A-Z]{2}$/.test(cc)) return "🏳️";
+    return String.fromCodePoint(
+        0x1F1E6 + cc.charCodeAt(0) - 65,
+        0x1F1E6 + cc.charCodeAt(1) - 65,
+    );
+}
+
+/** Intl.DisplayNames("zh-Hans", {type:"region"}) 惰性实例：undefined=未初始化，null=环境不可用。 */
+let vpnGateRegionDisplayNames;
+/**
+ * 取懒加载的中文地区名显示器；运行环境不支持 Intl.DisplayNames 时返回 null（调用方回退英文名/代码）。
+ * @returns {Intl.DisplayNames|null}
+ */
+function vpnGateRegionNames() {
+    if (vpnGateRegionDisplayNames !== undefined) return vpnGateRegionDisplayNames;
+    try {
+        vpnGateRegionDisplayNames = new Intl.DisplayNames(["zh-Hans"], { type: "region" });
+    } catch {
+        vpnGateRegionDisplayNames = null;
+    }
+    return vpnGateRegionDisplayNames;
+}
+
+/**
+ * 归一国家代码：大写、只留 [A-Z0-9]、为空用 "XX"，再应用别名映射（如 UK → GB）。
+ * @param {unknown} raw 原始 CountryShort（或已归一代码）
+ * @returns {string} 归一后的国家代码（至少 "XX"）
+ */
+function normalizeVpnGateCountryCode(raw) {
+    const cc = sanitizeCountryCode(raw);
+    return VPNGATE_COUNTRY_CODE_ALIASES[cc] || cc;
+}
+
+/**
+ * 解析节点的展示用国家信息：国旗 emoji + 中文国家名（无任何特殊地区名覆盖）。
+ * 规则：
+ *   1) 两位字母代码交给 Intl.DisplayNames("zh-Hans") 翻译；返回值等于代码本身或「未知地区」视为不认识；
+ *   2) 不认识 / 非两位代码 / Intl 不可用：白旗 🏳️ + 上游 CountryLong（没有则用国家代码），避免出现伪国旗；
+ *      `countryLong` 内部的换行 / 行分隔符（`\r`、`\n`、U+2028、U+2029）会先折叠为空格再去除首尾空白。
+ * @param {string} cc 已归一的国家代码
+ * @param {unknown} countryLong 上游 CountryLong 原文（可空）
+ * @returns {{cc: string, flag: string, name: string}}
+ */
+function resolveVpnGateCountry(cc, countryLong) {
+    const longName = String(countryLong === null || countryLong === undefined ? "" : countryLong)
+        .replace(/[\r\n\u2028\u2029]+/g, " ")
+        .trim();
+    if (/^[A-Z]{2}$/.test(cc)) {
+        let localized = "";
+        const display = vpnGateRegionNames();
+        if (display) {
+            try {
+                localized = String(display.of(cc) || "").trim();
+            } catch {
+                localized = "";
+            }
+        }
+        if (localized && localized !== cc && localized !== "未知地区") {
+            return { cc, flag: vpnGateFlagEmoji(cc), name: localized };
+        }
+    }
+    return { cc, flag: "🏳️", name: longName || cc };
+}
+
+/**
+ * 取节点所属国家代码：优先节点上的 countryShort 字段；缺失（旧库存 / 手工构造）时从名字兜底：
+ * 先试旧命名 `JP住宅-1` 的字面前缀，再试新命名的国旗 emoji 反解；都没有则 "XX"。
+ * @param {object} node 落地节点
+ * @returns {string} 归一后的国家代码（至少 "XX"）
+ */
+function vpnGateNodeCountryCode(node) {
+    const rawShort = node && node.countryShort;
+    if (rawShort !== null && rawShort !== undefined && String(rawShort).trim() !== "") {
+        return normalizeVpnGateCountryCode(rawShort);
+    }
+    const name = node && typeof node.name === "string" ? node.name : "";
+    const legacy = /^([A-Z0-9]+)(?:住宅|机房)-[1-9]\d*$/.exec(name);
+    if (legacy) return normalizeVpnGateCountryCode(legacy[1]);
+    const fromFlag = vpnGateCountryCodeFromFlag(name);
+    if (fromFlag) return normalizeVpnGateCountryCode(fromFlag);
+    return "XX";
+}
+
+/**
+ * 取节点类别（住宅 / 机房）：优先 classRank（0=住宅，1=机房）；缺失时从名字后缀兜底。
+ * @param {object} node 落地节点
+ * @returns {string} VPNGATE_LABEL_HOME 或 VPNGATE_LABEL_IDC
+ */
+function vpnGateNodeLabel(node) {
+    if (node && node.classRank === 1) return VPNGATE_LABEL_IDC;
+    if (node && node.classRank === 0) return VPNGATE_LABEL_HOME;
+    const name = node && typeof node.name === "string" ? node.name : "";
+    const suffix = /-(住宅|机房)-[1-9]\d*$/.exec(name) || /(住宅|机房)-[1-9]\d*$/.exec(name);
+    return suffix && suffix[1] === VPNGATE_LABEL_IDC ? VPNGATE_LABEL_IDC : VPNGATE_LABEL_HOME;
+}
+
+/**
+ * 给选中的节点命名：`<国旗> <中文国家名>-<住宅|机房>-<n>`（国旗与国名间有一个空格），
+ * 如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-机房-1`。
+ * 国旗与中文名来自节点上的 countryShort（上游 CountryShort 归一）与 countryLong（兜底英文名）；
+ * 序号按 `(展示前缀 | 类别)` 维度在最终选点顺序中从 1 递增，保证唯一且可读
+ * （如 `🇯🇵 日本-住宅-1`、`🇯🇵 日本-住宅-2`、`🇯🇵 日本-机房-1` 各自独立计数；
+ *   兜底英文名恰好相同也能靠序号区分，节点名不会重复）。
  * @param {object[]} nodes 选中的节点
  * @returns {object[]} 带 name 字段的新节点数组（不改原对象）
  */
 function nameVpnGateNodes(nodes) {
     const counters = new Map();
-    return nodes.map((node) => {
-        const cc = sanitizeCountryCode(node && node.countryShort);
-        const label = node && node.classRank === 1 ? VPNGATE_LABEL_IDC : VPNGATE_LABEL_HOME;
-        const key = `${cc}|${label}`;
+    return (Array.isArray(nodes) ? nodes : []).map((node) => {
+        const cc = vpnGateNodeCountryCode(node);
+        const country = resolveVpnGateCountry(cc, node && node.countryLong);
+        const label = vpnGateNodeLabel(node);
+        const prefix = `${country.flag} ${country.name}`;
+        const key = `${prefix}|${label}`;
         const index = (counters.get(key) || 0) + 1;
         counters.set(key, index);
-        return { ...node, name: `${cc}${label}-${index}` };
+        return { ...node, name: `${prefix}-${label}-${index}` };
     });
 }
 
@@ -2941,6 +3448,8 @@ function buildVpnGatePool(csvText) {
             ...parsed,
             hostName,
             countryShort: String(fields[6] === null || fields[6] === undefined ? "" : fields[6]).trim(),
+            // CountryLong（上游英文国名，如 "Japan"）：中文名兜底时使用，仅在 Intl 不认识该代码时生效
+            countryLong: String(fields[5] === null || fields[5] === undefined ? "" : fields[5]).trim(),
             // 离线先验：public-vpn 前缀是机房（排后），其余视为家宽（排前）
             classRank: /^public-vpn/i.test(hostName) ? 1 : 0,
             score: toFiniteNumber(fields[2]),
@@ -2954,15 +3463,17 @@ function buildVpnGatePool(csvText) {
 
 /**
  * 校验一条落地节点是否还能用于渲染（KV 里可能存着旧版本 / 损坏数据）。
- * name 必须符合新命名格式（`JP住宅-1` / `JP机房-1`），因此旧命名缓存会被判为不可用。
+ * name 必须是当前展示命名格式（`🇯🇵 日本-住宅-1`）或旧版纯代码命名（`JP住宅-1`，仅用于库存迁移：
+ * vpnGateStockNodes 会把旧名节点交给 nameVpnGateNodes 统一改成当前展示名）；更早的 `VPNGate-JP-1`
+ * 以及任何非上述格式（含无空格展示名 `🇯🇵日本-住宅-1`）一律判不可用。
  * @param {unknown} node 待校验对象
  * @returns {boolean}
  */
 function isValidVpnGateNode(node) {
     if (!node || typeof node !== "object") return false;
     if (typeof node.name !== "string" || !node.name) return false;
-    // 只接受新命名格式（JP住宅-1 / JP机房-1），旧的 VPNGate-JP-1 缓存数据一律视为不可用
-    if (!VPNGATE_NAME_RE.test(node.name)) return false;
+    // 当前展示命名（带空格）或旧版纯代码命名（迁移兼容），两者都不匹配才丢弃
+    if (!VPNGATE_NAME_RE.test(node.name) && !VPNGATE_LEGACY_NAME_RE.test(node.name)) return false;
     if (typeof node.host !== "string" || !node.host) return false;
     if (!Number.isInteger(node.port) || node.port < PORT_MIN || node.port > PORT_MAX) return false;
     for (const field of ["ca", "cert", "key"]) {
@@ -3035,8 +3546,13 @@ function renderVpnGateProxy(node) {
 
 /**
  * 拉取 VPN Gate API 的 CSV 正文（6s 超时，仅 2xx 视为成功）。
- * 任何失败（超时 / 网络异常 / 非 2xx）都返回空串，不抛错。
- * @returns {Promise<string>} CSV 正文，或空串
+ * 流式读取响应体并逐块累积成文本：
+ *   - 正常读完：返回完整 CSV 正文（与 res.text() 等价）；
+ *   - 超时 / 读流中断（含 AbortError）：不丢弃已收到的数据，截到最后一个换行符为止
+ *     （丢弃末尾可能不完整的半行）后返回，使慢响应下仍能解析出住宅落地节点；
+ *   - 未收到任何完整行、非 2xx、连接失败等：返回空串。
+ * 不抛错。
+ * @returns {Promise<string>} CSV 正文 / 已完整收到的行，或空串
  */
 async function fetchVpnGateCsv() {
     const controller = new AbortController();
@@ -3050,7 +3566,27 @@ async function fetchVpnGateCsv() {
             signal: controller.signal,
         });
         if (!res || !res.ok) return "";
-        return await res.text();
+        // 无流式能力的环境（无 body / getReader）回退到一次性读取
+        const reader = res.body && typeof res.body.getReader === "function" ? res.body.getReader() : null;
+        if (!reader) return await res.text();
+
+        const decoder = new TextDecoder();
+        let text = "";
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) text += decoder.decode(value, { stream: true });
+            }
+            // 流正常结束：flush 解码器残留字节，返回完整正文
+            text += decoder.decode();
+            return text;
+        } catch {
+            // 超时 / 读取中断：保留已完整收到的行（截到最后一个换行符，丢弃半行）
+            try { Promise.resolve(reader.cancel()).catch(() => { /* 忽略 */ }); } catch { /* 忽略 */ }
+            const cut = text.lastIndexOf("\n");
+            return cut >= 0 ? text.slice(0, cut) : "";
+        }
     } catch {
         return "";
     } finally {
@@ -3059,40 +3595,218 @@ async function fetchVpnGateCsv() {
 }
 
 /**
- * 取 VPN Gate 落地节点池（KV 缓存 → 未命中则拉取 API + 解析 + 选点 → 回写 KV）。
- * 缓存语义（只用 KV，不做模块级内存缓存）：
- *   - 命中：缓存 `{at, nodes}` 且 `Date.now() - at` 小于 TTL（有节点 3h / 空节点 5min），且节点全部通过基本校验；
- *   - 未命中：拉取 API；有节点则写 `{at, nodes}`（TTL 3h），否则写 `{at, nodes: []}`（TTL 5min）。
- * 永不抛错：任何异常 / 坏数据都按「没有可用落地节点」处理，返回 []。
+ * 防御性归一：只留通过 isValidVpnGateNode 的节点，再按 `host|port` 去重（保留先出现）
+ * 与 `name` 去重（保留先出现）。上游产出的数组本来就是合法且唯一的，这里主要挡 KV 脏数据。
+ * @param {unknown} nodes 待归一的节点列表（KV 里的 nodes 可能不是数组）
+ * @returns {object[]} 归一后的新数组（不改原对象）
+ */
+function normalizeVpnGateNodes(nodes) {
+    if (!Array.isArray(nodes)) return [];
+    const seenEndpoint = new Set();
+    const seenName = new Set();
+    const out = [];
+    for (const node of nodes) {
+        if (!isValidVpnGateNode(node)) continue;
+        const endpoint = `${node.host}|${node.port}`;
+        if (seenEndpoint.has(endpoint) || seenName.has(node.name)) continue;
+        seenEndpoint.add(endpoint);
+        seenName.add(node.name);
+        out.push(node);
+    }
+    return out;
+}
+
+/**
+ * 取 KV 里的落地节点库存（覆盖前库存）。混合损坏数据只丢坏节点，不整池作废；
+ * 缺失 / nodes 非数组 / 读失败（kvJson 已吞错返回 null）→ 空库存。
+ * 库存最多取 VPNGATE_MAX_NODES 个（防止外来脏数据把响应撑到 48 个以上）。
+ * 旧版库存里的纯代码命名（如 `JP住宅-1`，v2 键上线早期写入）
+ * 在这里经 nameVpnGateNodes 统一改成当前「国旗 + 空格 + 中文国名」展示名（`🇯🇵 日本-住宅-1`），
+ * 因此上游失败只回退库存时也能立刻看到新名字。
+ * @param {object|null} cached KV 里读到的 {at, nodes}
+ * @returns {object[]} 可用库存节点数组（可能为空；name 已是新展示格式）
+ */
+function vpnGateStockNodes(cached) {
+    if (!cached || !Array.isArray(cached.nodes)) return [];
+    const stock = normalizeVpnGateNodes(cached.nodes).slice(0, VPNGATE_MAX_NODES);
+    return nameVpnGateNodes(stock);
+}
+
+/**
+ * 把覆盖前的 KV 库存与本次上游最新版合并成响应用的落地节点列表：
+ *   - 先按顺序纳入库存节点（`host|port` 去重，同端点只留先出现的那条），位置即库存顺序；
+ *   - 再遍历最新版：端点已存在 → 在原位置用最新版节点替换（保留位置、数据取新）；
+ *     端点不存在 → 追加到末尾；
+ *   - 最后统一走 nameVpnGateNodes 重新编号（按 `展示前缀(国旗 + 空格 + 中文名)|类别` 从 1 递增），
+ *     因此「库存里已有 `🇯🇵 日本-住宅-1`」与「最新版新端点原名也叫 `🇯🇵 日本-住宅-1`」不会重名。
+ * 结果只用于渲染响应（最多 48 个），绝不回写 KV（KV 里只存最新版原样 ≤24 个）。
+ * @param {object[]} stock 覆盖前库存节点（来自 vpnGateStockNodes）
+ * @param {object[]} fresh 本次上游最新版节点（来自 buildVpnGatePool，已校验）
+ * @returns {object[]} 合并去重并重新命名后的节点数组（新对象，不改入参）
+ */
+function mergeVpnGatePools(stock, fresh) {
+    const merged = [];
+    const indexOf = new Map();   // `host|port` -> merged 中的下标
+    for (const node of normalizeVpnGateNodes(stock)) {
+        const key = `${node.host}|${node.port}`;
+        if (indexOf.has(key)) continue;
+        indexOf.set(key, merged.length);
+        merged.push(node);
+    }
+    for (const node of normalizeVpnGateNodes(fresh)) {
+        const key = `${node.host}|${node.port}`;
+        const at = indexOf.get(key);
+        if (at !== undefined) {
+            merged[at] = node;   // 同端点：原位置替换为最新版数据
+            continue;
+        }
+        indexOf.set(key, merged.length);
+        merged.push(node);
+    }
+    return nameVpnGateNodes(merged);
+}
+
+/** 节点名解析不出「国家代码 + 类别」时的兜底统计分组键（正常节点名不会落到这里）。 */
+const VPNGATE_STATS_UNKNOWN_GROUP = "未知";
+
+/**
+ * 统计落地节点按「国家代码 + 类别」分组后的数量（日志用的纯函数）。
+ *
+ * 分组键形如 `JP住宅` / `JP机房`（日志格式与展示名解耦：展示名带国旗和中文国名，统计仍用 ASCII 代码）：
+ * 国家代码取节点 `countryShort`（缺失时从名字兜底），类别取 `classRank`（缺失时从名字兜底）；
+ * 非对象 / null / 数组节点统一归入 `未知`；普通对象缺 `countryShort` 时会先从名字（旧命名前缀或国旗）兜底、仍无则落到 `XX`，
+ * 缺 `classRank` 时从名字后缀兜底（默认 `住宅`），仅当拼出的分组键无法匹配 `国家代码+类别` 格式时才归入 `未知`。
+ * 键顺序固定，保证同一次拉取的日志可读、可逐次比对：
+ *   1) 合法分组按国家代码 ASCII 升序；
+ *   2) 同一国家内 `住宅` 排在 `机房` 前；
+ *   3) `未知` 排在所有合法分组之后。
+ * 空节点列表（或非数组）返回 `{}`。
+ * @param {object[]} nodes 最终下发的落地节点数组（读 countryShort / classRank，缺失时从 name 兜底）
+ * @returns {Record<string, number>} 分组键 → 节点数（普通对象，键的插入顺序即排序后的顺序）
+ */
+function summarizeVpnGateNodeStats(nodes) {
+    const list = Array.isArray(nodes) ? nodes : [];
+    const counts = new Map();   // 分组键 -> 节点数
+    const meta = new Map();     // 分组键 -> {unknown, cc, rank}（排序用元数据）
+    for (const node of list) {
+        const group = node && typeof node === "object" && !Array.isArray(node)
+            ? `${vpnGateNodeCountryCode(node)}${vpnGateNodeLabel(node)}`
+            : VPNGATE_STATS_UNKNOWN_GROUP;
+        const parts = /^([A-Z0-9]+)(住宅|机房)$/.exec(group);
+        const key = parts ? group : VPNGATE_STATS_UNKNOWN_GROUP;
+        if (!meta.has(key)) {
+            meta.set(key, parts
+                ? {
+                    unknown: false,
+                    cc: parts[1],
+                    rank: parts[2] === VPNGATE_LABEL_HOME ? VPNGATE_SORT_RANK_HOME : VPNGATE_SORT_RANK_IDC,
+                }
+                : { unknown: true, cc: "", rank: VPNGATE_SORT_RANK_HOME });
+        }
+        counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    const ordered = [...counts.keys()].sort((a, b) => {
+        const ma = meta.get(a);
+        const mb = meta.get(b);
+        if (ma.unknown || mb.unknown) {
+            if (ma.unknown && mb.unknown) return a < b ? -1 : a > b ? 1 : 0;
+            return ma.unknown ? 1 : -1;
+        }
+        if (ma.cc !== mb.cc) return ma.cc < mb.cc ? -1 : 1;
+        if (ma.rank !== mb.rank) return ma.rank < mb.rank ? -1 : 1;
+        return a < b ? -1 : a > b ? 1 : 0;
+    });
+    const stats = {};
+    for (const group of ordered) {
+        stats[group] = counts.get(group);
+    }
+    return stats;
+}
+
+/**
+ * 输出一条 VPN Gate 落地节点拉取统计日志（每次 loadVPNGatePool 调用恰好 1 条），形如：
+ *   `[vpngate] {"kv":12,"upstream":24,"merged":30,"stats":{"JP住宅":5,"JP机房":2,"US住宅":3}}`
+ *
+ * 四个字段：
+ *   - `kv`：本次从 KV 库存读取并归一化后的有效节点数（stock.length）；
+ *   - `upstream`：本次从上游实际解析并入选的有效节点数（fresh.length；上游失败为 0）；
+ *   - `merged`：库存与最新版合并去重后最终下发的节点数（回退库存时为库存数）；
+ *   - `stats`：最终下发节点按「国家代码 + 类别」分组的计数（见 summarizeVpnGateNodeStats），空节点为 `{}`。
+ * 日志只含数量与统计分组名，不含 token / 主机 / 端口 / 凭据 / PEM / UA。
+ * 本函数永不抛错（内部 try/catch 静默忽略）：日志只是观测手段，绝不能影响订阅响应。
+ * @param {number} kvCount KV 库存有效节点数（stock.length）
+ * @param {number} upstreamCount 上游本次有效节点数（fresh.length）
+ * @param {object[]} mergedNodes 最终返回的落地节点数组
+ * @returns {void}
+ */
+function logVpnGatePoolStats(kvCount, upstreamCount, mergedNodes) {
+    try {
+        const nodes = Array.isArray(mergedNodes) ? mergedNodes : [];
+        const payload = {
+            kv: Number.isFinite(kvCount) ? kvCount : 0,
+            upstream: Number.isFinite(upstreamCount) ? upstreamCount : 0,
+            merged: nodes.length,
+            stats: summarizeVpnGateNodeStats(nodes),
+        };
+        console.log(`[vpngate] ${JSON.stringify(payload)}`);
+    } catch {
+        // 序列化失败 / console 不可用：静默忽略，订阅照常返回
+    }
+}
+
+/**
+ * 取 VPN Gate 落地节点（每次 YAML 订阅：读 KV 库存 + 实时请求上游，上游成功就更新库存）。
+ * 流程：
+ *   1) 并行：`kvJson(env, KV_VPNGATE)` 直读 KV 库存（该键不在内存缓存白名单，见第 3.1 节）
+ *      并只保留合法节点作为 stock；`fetchVpnGateCsv()` 拉上游 CSV（流式，失败返回 ""）；
+ *   2) `buildVpnGatePool(csv)` 解析 → 过滤 → 去重 → 排序 → 选点（≤24）→ 命名，得 fresh；
+ *   3) fresh 非空（上游成功）：**先** `kvPutJson` 把 fresh 原样写进 KV 覆盖旧库存
+ *      （不设 expirationTtl：上游故障期间库存不会过期，直到下次成功覆写；写入的是 fresh
+ *      而不是合并结果，避免 KV 越写越大），**再**返回 mergeVpnGatePools(stock, fresh)；
+ *   4) fresh 为空（上游失败）：不写 / 不删 KV，直接返回 stock（至少还有库存可用）。
+ * 无论走哪条分支，返回前都调用 logVpnGatePoolStats 输出且仅输出一条 `[vpngate] {json}` 统计日志
+ * （KV 库存数 / 上游有效数 / 最终下发数 / 分组统计，见第 8.2 节）；日志失败静默忽略。
+ * 永不抛错：任一步异常都退化为「只用当前已拿到的一半」（最坏返回 []）。
  * @param {object} env Worker 环境（需含 KV）
  * @returns {Promise<object[]>} 带 name 的落地节点数组（可能为空）
  */
 async function loadVPNGatePool(env) {
-    try {
-        const cached = await kvJson(env, KV_VPNGATE);
-        const now = Date.now();
-        if (cached && Array.isArray(cached.nodes)) {
-            const at = Number(cached.at) || 0;
-            const ttlMs = (cached.nodes.length ? VPNGATE_CACHE_TTL : VPNGATE_FAIL_TTL) * 1000;
-            if (at > 0 && now - at < ttlMs) {
-                if (cached.nodes.length === 0) return [];
-                if (cached.nodes.every(isValidVpnGateNode)) return cached.nodes;
-                // 缓存里的节点已损坏 → 视为未命中，继续走拉取
-            }
-        }
+    // 1) 库存与上游并行；两步各自吞错，互不拖累
+    const [cached, csv] = await Promise.all([
+        kvJson(env, KV_VPNGATE),      // 直读 KV（不在缓存白名单），失败返回 null
+        fetchVpnGateCsv(),            // 流式拉取，永远返回字符串
+    ]);
+    const stock = vpnGateStockNodes(cached);
 
-        const csv = await fetchVpnGateCsv();
-        const nodes = csv ? buildVpnGatePool(csv) : [];
-        const savedAt = Date.now();
-        if (nodes.length) {
-            await kvPutJson(env, KV_VPNGATE, { at: savedAt, nodes }, { expirationTtl: VPNGATE_CACHE_TTL });
-            return nodes;
+    let fresh = [];
+    if (csv) {
+        try {
+            fresh = normalizeVpnGateNodes(buildVpnGatePool(csv));
+        } catch {
+            fresh = [];
         }
-        await kvPutJson(env, KV_VPNGATE, { at: savedAt, nodes: [] }, { expirationTtl: VPNGATE_FAIL_TTL });
-        return [];
-    } catch {
-        return [];
     }
+
+    // 4) 上游失败：不动 KV（不覆盖、不写空池），只用库存兜底
+    if (!fresh.length) {
+        logVpnGatePoolStats(stock.length, 0, stock);
+        return stock;
+    }
+
+    // 3) 上游成功：先把最新版原样写入库存（不设 TTL、不写合并结果），再合并下发
+    try {
+        await kvPutJson(env, KV_VPNGATE, { at: Date.now(), nodes: fresh });
+    } catch {
+        // kvPutJson 本身已吞错；这里再兜一层，写失败不影响本次仍然下发合并结果
+    }
+    let merged;
+    try {
+        merged = mergeVpnGatePools(stock, fresh);
+    } catch {
+        merged = stock;
+    }
+    logVpnGatePoolStats(stock.length, fresh.length, merged);
+    return merged;
 }
 
 /* ============================================================================
@@ -3498,16 +4212,123 @@ html[data-theme="dark"] .theme-toggle .icon-moon{display:none}
  * 11. 接口实现
  * ========================================================================== */
 
+/* ------------------ 11.1 登录失败计数（isolate 级纯内存） ------------------
+ *
+ * 为什么不是 KV：公开 demo 模板会被扫，登录接口的失败计数全部落 KV 意味着攻击者
+ * 可以靠爆破请求刷掉每日 KV 读写额度（免费额度 10 万次/天），把整个实例拖进 500。
+ * 防爆破是「尽力而为」的附加防线，真正的安全底线是足够强的 ADMIN 密码，所以这里
+ * 用 isolate 级内存计数：零 KV 读写、零网络开销。
+ *
+ * 语义
+ *   - 按 IP（CF-Connecting-IP）计数，同一 IP 累计失败达到 LOGIN_FAIL_LIMIT（5）后，
+ *     在窗口内一律 429，即使密码正确也拒绝（防爆破优先于认证）。
+ *   - 滑动窗口：每次失败都把 expireAt 重置为 now + LOGIN_FAIL_TTL（600s），与旧 KV
+ *     实现的 expirationTtl 每次写刷新语义一致。过期条目视为不存在，读取时顺手删。
+ *   - 容量上限：CF 下攻击者可伪造大量来源 IP，因此条目数上限 LOGIN_FAIL_STORE_MAX
+ *     （4096）。新增条目越界时先全量清理过期条目，仍越界则按 Map 插入顺序淘汰最旧。
+ *   - 单 isolate：跨 isolate 不同步、实例重启即清空，只作为尽力限流。
+ * ------------------------------------------------------------------------- */
+
+/**
+ * 登录失败计数存储：ip -> { fails: number, expireAt: number }（expireAt 为绝对毫秒时间戳）。
+ * 只在本 isolate 内有效，从不持久化，也从不同 KV 交换数据。
+ * @type {Map<string, {fails: number, expireAt: number}>}
+ */
+const LOGIN_FAIL_STORE = new Map();
+
+/**
+ * 全量清理已过期条目（惰性清理的批量版，只在容量越界时调用）。
+ * @param {number} [now] 当前毫秒时间戳，默认 Date.now()
+ * @returns {number} 被删除的条目数
+ */
+function sweepLoginFailures(now = Date.now()) {
+    let removed = 0;
+    for (const [ip, entry] of LOGIN_FAIL_STORE) {
+        if (!entry || now >= entry.expireAt) {
+            LOGIN_FAIL_STORE.delete(ip);
+            removed += 1;
+        }
+    }
+    return removed;
+}
+
+/**
+ * 读取某 IP 当前失败次数：过期条目视为不存在并顺手删除（惰性清理）。
+ * @param {string} ip 来源 IP
+ * @param {number} [now] 当前毫秒时间戳，默认 Date.now()
+ * @returns {number} 当前失败次数，无有效条目时为 0
+ */
+function readLoginFailures(ip, now = Date.now()) {
+    const entry = LOGIN_FAIL_STORE.get(ip);
+    if (!entry) return 0;
+    if (now >= entry.expireAt) {
+        LOGIN_FAIL_STORE.delete(ip);
+        return 0;
+    }
+    return entry.fails;
+}
+
+/**
+ * 容量保护：条目数超过 LOGIN_FAIL_STORE_MAX 时，先全量清过期，再按插入顺序淘汰最旧条目。
+ * @param {string} ip 当前正在写入的 IP（保护它不被刚插入就淘汰）
+ */
+function enforceLoginFailStoreLimit(ip) {
+    if (LOGIN_FAIL_STORE.size <= LOGIN_FAIL_STORE_MAX) return;
+    sweepLoginFailures();
+    while (LOGIN_FAIL_STORE.size > LOGIN_FAIL_STORE_MAX) {
+        const oldest = LOGIN_FAIL_STORE.keys().next().value;
+        if (oldest === undefined || oldest === ip) break;   // 只剩当前条目时不再淘汰
+        LOGIN_FAIL_STORE.delete(oldest);
+    }
+}
+
+/**
+ * 记一次登录失败：过期或缺失则插入新条目（fails = 1），否则原地递增。
+ * 会在同一段同步代码里完成「取旧值 → 递增 → 写回」，因此并发请求不会丢计数。
+ * 原地递增不改变 Map 的插入顺序，存活条目的淘汰顺序保持稳定。
+ * @param {string} ip 来源 IP
+ * @returns {number} 递增后的失败次数
+ */
+function recordLoginFailure(ip) {
+    const now = Date.now();
+    const expireAt = now + LOGIN_FAIL_TTL * 1000;
+    const entry = LOGIN_FAIL_STORE.get(ip);
+    if (entry && now < entry.expireAt) {
+        entry.fails += 1;                 // 原地更新，插入顺序不变
+        entry.expireAt = expireAt;        // 滑动窗口：每次失败都往后推 TTL
+        return entry.fails;
+    }
+    if (entry) LOGIN_FAIL_STORE.delete(ip);   // 过期条目按「不存在」处理，重新排到队尾
+    LOGIN_FAIL_STORE.set(ip, { fails: 1, expireAt });
+    enforceLoginFailStoreLimit(ip);
+    return 1;
+}
+
+/**
+ * 清空整份登录失败计数（供测试 / 自检使用，HTTP 路由不调用）。
+ * 等价于「重启 isolate」后的干净状态。
+ * @returns {void}
+ */
+function clearLoginFailures() {
+    LOGIN_FAIL_STORE.clear();
+}
+
+/**
+ * POST /api/login：校验管理员密码，成功则下发会话 Cookie。
+ * 防爆破计数全部走 isolate 级内存（第 11.1 节），此函数内不访问 env.KV。
+ * @param {Request} request 原始请求
+ * @param {object} env 环境绑定（仅用于 authKey 派生）
+ * @param {string} host 请求主机名
+ * @param {string} ua User-Agent
+ * @returns {Promise<Response>}
+ */
 async function handleLogin(request, env, host, ua) {
     if (request.method !== "POST") return json({ ok: false, error: "请用 POST" }, 405);
 
     const ip = request.headers.get("cf-connecting-ip") || "unknown";
-    const failKey = `${KV_AUTH_FAIL}${ip}`;
 
-    // 防爆破：先看失败次数
-    let fails = 0;
-    try { fails = Number(await env.KV.get(failKey)) || 0; } catch { fails = 0; }
-    if (fails >= LOGIN_FAIL_LIMIT) {
+    // 防爆破：先看失败次数（同步读内存，顺带惰性清理过期条目）
+    if (readLoginFailures(ip) >= LOGIN_FAIL_LIMIT) {
         return json({ ok: false, error: "尝试次数过多，请 10 分钟后再试" }, 429);
     }
 
@@ -3518,11 +4339,16 @@ async function handleLogin(request, env, host, ua) {
     const expect = authKey(env, host, ua);
     const candidate = md5(password + host + ua);
     if (!password || !safeEqual(candidate, expect)) {
-        try { await env.KV.put(failKey, String(fails + 1), { expirationTtl: LOGIN_FAIL_TTL }); } catch { /* 忽略 */ }
+        // await request.json() 期间同 IP 的并发请求可能已经改过计数，这里重新取一次并判限。
+        // 下面整段（取计数 → 判限 → 递增写回）没有任何 await，JS 单线程下不会被别的请求穿插。
+        if (readLoginFailures(ip) >= LOGIN_FAIL_LIMIT) {
+            return json({ ok: false, error: "尝试次数过多，请 10 分钟后再试" }, 429);
+        }
+        recordLoginFailure(ip);
         return json({ ok: false, error: "密码错误" }, 401);
     }
 
-    try { await env.KV.delete(failKey); } catch { /* 忽略 */ }
+    LOGIN_FAIL_STORE.delete(ip);
     const headers = new Headers(JSON_HEADERS);
     headers.set("set-cookie", sessionCookie(expect, COOKIE_MAX_AGE));
     return new Response(JSON.stringify({ ok: true, key: expect }), { status: 200, headers });
@@ -3559,6 +4385,8 @@ async function handleSubToken(env, url, host, ua) {
 
 async function handleSubTokenReset(env, url, host, ua) {
     // 先取当前记录，确保新 token 与旧值不同（同一毫秒内连续重置也成立）
+    // readSubTokenRecord 直读 KV（token 不在内存缓存白名单），这里的 kvPutJson 也不需要
+    // 失效任何缓存：别的 isolate 下一次 /sub 直读 KV 就会拿到新 token，旧 token 立刻失效。
     const previous = await readSubTokenRecord(env);
     const next = uniqueSubToken(env, host, ua, previous);
     await kvPutJson(env, KV_SUB_TOKEN, next);
@@ -3615,6 +4443,7 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     if (!url.searchParams.has("token")) return subNotFound();
     const token = url.searchParams.get("token") || "";
     if (!token) return subNotFound();
+    // 直读 KV 取当前 token（不走内存缓存）：重置后旧链接立刻 404，不受 300s 缓存影响
     const stored = await readSubToken(env);
     if (!stored || !safeEqual(token, stored)) return subNotFound();
 
@@ -3627,14 +4456,14 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
     let body = "";
     try {
         if (shadowrocket) {
-            // 小火箭订阅不含落地节点：不请求 VPN Gate（也就不会为它写 KV 缓存），
+            // 小火箭订阅不含落地节点：不请求 VPN Gate、也不读 / 不写 vpngate:pool:v2，
             // 但同样实时拉一次 admin/ips.json 决定节点端点
             const endpoints = await resolveEndpoints(env, ua);
             body = 生成Shadowrocket订阅(wg, masque, endpoints, includeIpv6);
         } else {
-            // YAML 订阅：并行取 VPN Gate 落地节点池与在线端点配置。
-            // 两者都永不抛错：loadVPNGatePool 失败 / 空结果时落地节点数组为空（「🏠 落地选择」只剩
-            // ["🚀 节点选择"]）；resolveEndpoints 失败时回退内置 CFG.endpoints。订阅照常 200。
+            // YAML 订阅：并行取 VPN Gate 落地节点（库存 + 上游最新版合并）与在线端点配置。
+            // 两者都永不抛错：落地节点为空时「🏠 落地选择」只剩 ["🚀 节点选择"]；
+            // resolveEndpoints 失败时回退内置 CFG.endpoints。订阅照常 200。
             const [vpnGateNodes, endpoints] = await Promise.all([
                 loadVPNGatePool(env),
                 resolveEndpoints(env, ua),
@@ -3812,4 +4641,8 @@ export {
     GetMASQUEH3,
     GetMASQUEH2,
     parseEndpoint,
+    // KV 内存缓存：清空缓存（强制回源），供自检 / 测试复用
+    clearKvCache,
+    // 登录失败计数（isolate 内存）：清空整份存储，供自检 / 测试复用
+    clearLoginFailures,
 };
